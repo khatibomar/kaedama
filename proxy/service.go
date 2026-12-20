@@ -43,8 +43,11 @@ func New() *Service {
 	}
 
 	client := &http.Client{
-		Transport: transport,
-		Timeout:   30 * time.Second,
+		Transport: &anikotoTransport{
+			upstream: transport,
+			slot:     make(chan struct{}, 1),
+		},
+		Timeout: 30 * time.Second,
 	}
 
 	return &Service{
@@ -171,6 +174,9 @@ func (s *Service) URL(ctx context.Context, requestURL *url.URL, customOrigin, cu
 		if len(values) > 0 {
 			headers[key] = values[0]
 		}
+	}
+	if values := resp.Header.Values("Cache-Control"); len(values) > 1 {
+		headers["Cache-Control"] = strings.Join(values, ", ")
 	}
 
 	isM3U8 := IsM3U8ContentType(contentType) || IsM3U8URL(targetURL)

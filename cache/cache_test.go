@@ -3,6 +3,7 @@ package cache
 import (
 	"fmt"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -46,6 +47,28 @@ func TestSetAndGet(t *testing.T) {
 	if retrieved != value {
 		t.Errorf("expected value %v, got %v", value, retrieved)
 	}
+}
+
+func TestSetUntilRespectsEarlierDeadline(t *testing.T) {
+	t.Parallel()
+
+	c := New(time.Minute, 1024)
+	synctest.Test(t, func(t *testing.T) {
+		now := time.Now()
+		c.SetUntil("short", "value", 1, now.Add(10*time.Second))
+		c.SetUntil("long", "value", 1, now.Add(time.Hour))
+		time.Sleep(11 * time.Second)
+		if _, ok := c.Get("short"); ok {
+			t.Error("response survived its earlier deadline")
+		}
+		if _, ok := c.Get("long"); !ok {
+			t.Error("response expired before the configured TTL")
+		}
+		time.Sleep(time.Minute)
+		if _, ok := c.Get("long"); ok {
+			t.Error("response survived the configured TTL")
+		}
+	})
 }
 
 func TestGetNonExistentKey(t *testing.T) {
