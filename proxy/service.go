@@ -172,6 +172,9 @@ func (s *Service) URL(ctx context.Context, requestURL *url.URL, customOrigin, cu
 			headers[key] = values[0]
 		}
 	}
+	if values := resp.Header.Values("Cache-Control"); len(values) > 1 {
+		headers["Cache-Control"] = strings.Join(values, ", ")
+	}
 
 	isM3U8 := IsM3U8ContentType(contentType) || IsM3U8URL(targetURL)
 	isVTT := IsVTTContentType(contentType) || IsVTTURL(targetURL)

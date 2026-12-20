@@ -30,16 +30,16 @@ func TestServeProxyCacheCoalescesConcurrentMisses(t *testing.T) {
 			responses[i] = recorder
 			requests.Go(func() {
 				req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/proxy", nil)
-				handler.serveProxyCache(recorder, req, key, func() {
+				handler.serveProxyCache(recorder, req, key, func(fill *cacheFill) {
 					mu.Lock()
 					fetches++
 					mu.Unlock()
 					<-release
 
-					handler.cache.Set(key, &CachedResponse{
+					handler.storeProxyResponse(key, fill, &CachedResponse{
 						Status: http.StatusOK,
 						Body:   []byte(body),
-					}, int64(len(body)))
+					}, time.Time{})
 					recorder.WriteHeader(http.StatusOK)
 					_, _ = io.WriteString(recorder, body)
 				})
@@ -65,14 +65,6 @@ func TestBuildCacheKey(t *testing.T) {
 	t.Parallel()
 
 	const target = "https://example.com/stream.m3u8"
-
-	t.Run("no overrides keeps the bare target", func(t *testing.T) {
-		t.Parallel()
-
-		if got := buildCacheKey(target, "", ""); got != target {
-			t.Errorf("expected %q, got %q", target, got)
-		}
-	})
 
 	t.Run("overrides scope the key", func(t *testing.T) {
 		t.Parallel()
@@ -102,4 +94,71 @@ func TestBuildCacheKey(t *testing.T) {
 			t.Errorf("expected %q, got %q", a, b)
 		}
 	})
+}
+
+func TestServeProxyCacheSharesRateLimitWithWaiters(t *testing.T) {
+	t.Parallel()
+
+	handler := &api{cache: cache.New(time.Minute, 1024)}
+	synctest.Test(t, func(t *testing.T) {
+		const key = "segment"
+		const retryAfter = "12"
+
+		release := make(chan struct{})
+		var requests sync.WaitGroup
+		leader, waiter := httptest.NewRecorder(), httptest.NewRecorder()
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/proxy", nil)
+		requests.Go(func() {
+			handler.serveProxyCache(leader, req, key, func(fill *cacheFill) {
+				<-release
+				fill.retryAfter = new(retryAfter)
+				leader.WriteHeader(http.StatusTooManyRequests)
+			})
+		})
+		synctest.Wait()
+		requests.Go(func() {
+			handler.serveProxyCache(waiter, req, key, func(*cacheFill) {
+				t.Error("waiter made another upstream request")
+			})
+		})
+		synctest.Wait()
+		close(release)
+		requests.Wait()
+
+		if waiter.Code != http.StatusTooManyRequests || waiter.Header().Get("Retry-After") != retryAfter {
+			t.Errorf("waiter status = %d, headers = %v", waiter.Code, waiter.Header())
+		}
+		if waiter.Header().Get("Cache-Control") != "no-store" || handler.cache.Size() != 0 {
+			t.Error("rate-limit response must not be stored")
+		}
+	})
+}
+
+func TestCacheClearDiscardsOldFill(t *testing.T) {
+	t.Parallel()
+
+	handler := &api{cache: cache.New(time.Minute, 1024)}
+	const key = "segment"
+	oldFill, _ := handler.startCacheFill(key)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/cache/clear", nil)
+	handler.handleCacheClear(httptest.NewRecorder(), req)
+	newFill, waiting := handler.startCacheFill(key)
+	if waiting {
+		t.Fatal("request after the clear joined the old fill")
+	}
+
+	response := &CachedResponse{Status: http.StatusOK, Body: []byte("segment")}
+	handler.storeProxyResponse(key, oldFill, response, time.Time{})
+	handler.finishCacheFill(key, oldFill)
+	if _, ok := handler.cache.Get(key); ok {
+		t.Fatal("old fill repopulated the cleared cache")
+	}
+	if active, waiting := handler.startCacheFill(key); !waiting || active != newFill {
+		t.Fatal("finishing the old fill removed the new fill")
+	}
+	handler.storeProxyResponse(key, newFill, response, time.Time{})
+	handler.finishCacheFill(key, newFill)
+	if cached, ok := handler.cache.Get(key); !ok || cached != response {
+		t.Fatal("fill started after clear did not populate the cache")
+	}
 }

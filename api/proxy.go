@@ -7,6 +7,8 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
+	"time"
 
 	"github.com/khatibomar/kaedama/proxy"
 )
@@ -17,6 +19,14 @@ type CachedResponse struct {
 	Headers     map[string]string
 	Status      int
 	Body        []byte
+	StoredAt    time.Time
+	InitialAge  time.Duration
+}
+
+type cacheFill struct {
+	done       chan struct{}
+	epoch      uint64
+	retryAfter *string
 }
 
 // remoteHeaderDenylist contains headers that the remote host must not be
@@ -65,41 +75,78 @@ func (api *api) handleProxy(w http.ResponseWriter, r *http.Request) {
 	customOrigin := r.URL.Query().Get("origin")
 	customReferer := r.URL.Query().Get("referer")
 
-	// The same upstream URL is rewritten into different proxy URLs depending
-	// on the origin/referer overrides, so cached entries must be scoped to
-	// them as well. Otherwise a body cached without overrides would be
-	// replayed for a request that has them, and the rewritten inner
-	// segments would silently lose their origin/referer.
 	cacheKey := buildCacheKey(targetURL, customOrigin, customReferer)
 
-	api.serveProxyCache(w, r, cacheKey, func() {
-		api.fetchProxy(w, r, parsedOriginalURL, targetURL, customOrigin, customReferer, cacheKey)
+	api.serveProxyCache(w, r, cacheKey, func(fill *cacheFill) {
+		api.fetchProxy(w, r, parsedOriginalURL, targetURL, customOrigin, customReferer, cacheKey, fill)
 	})
 }
 
-func (api *api) serveProxyCache(w http.ResponseWriter, r *http.Request, key string, fetch func()) {
-	if api.writeCachedResponse(w, key) {
-		return
-	}
+func (api *api) serveProxyCache(w http.ResponseWriter, r *http.Request, key string, fetch func(*cacheFill)) {
+	for r.Context().Err() == nil {
+		if api.writeCachedResponse(w, key) {
+			return
+		}
 
-	done := make(chan struct{})
-	active, waiting := api.cacheFills.LoadOrStore(key, done)
-	if waiting {
+		fill, waiting := api.startCacheFill(key)
+		if !waiting {
+			defer api.finishCacheFill(key, fill)
+
+			if !api.writeCachedResponse(w, key) {
+				fetch(fill)
+			}
+			return
+		}
+
+		// Elect another fill if the previous request did not store a response.
 		select {
-		case <-active.(chan struct{}):
+		case <-fill.done:
+			if fill.retryAfter != nil {
+				w.Header().Set("Cache-Control", "no-store")
+				if *fill.retryAfter != "" {
+					w.Header().Set("Retry-After", *fill.retryAfter)
+				}
+				http.Error(w, http.StatusText(http.StatusTooManyRequests), http.StatusTooManyRequests)
+				return
+			}
 		case <-r.Context().Done():
 			return
 		}
-	} else {
-		defer func() {
-			api.cacheFills.Delete(key)
-			close(done)
-		}()
+	}
+}
+
+func (api *api) startCacheFill(key string) (*cacheFill, bool) {
+	api.cacheMu.Lock()
+	defer api.cacheMu.Unlock()
+
+	if fill, ok := api.cacheFills[key]; ok {
+		return fill, true
 	}
 
-	// Check again after a concurrent request had a chance to fill the cache.
-	if !api.writeCachedResponse(w, key) {
-		fetch()
+	fill := &cacheFill{done: make(chan struct{}), epoch: api.cacheEpoch}
+	if api.cacheFills == nil {
+		api.cacheFills = make(map[string]*cacheFill)
+	}
+	api.cacheFills[key] = fill
+	return fill, false
+}
+
+func (api *api) finishCacheFill(key string, fill *cacheFill) {
+	api.cacheMu.Lock()
+	defer api.cacheMu.Unlock()
+
+	if api.cacheFills[key] == fill {
+		delete(api.cacheFills, key)
+	}
+	close(fill.done)
+}
+
+func (api *api) storeProxyResponse(key string, fill *cacheFill, response *CachedResponse, expires time.Time) {
+	api.cacheMu.Lock()
+	defer api.cacheMu.Unlock()
+
+	if fill.epoch == api.cacheEpoch {
+		api.cache.SetUntil(key, response, int64(len(response.Body)), expires)
 	}
 }
 
@@ -113,6 +160,10 @@ func (api *api) writeCachedResponse(w http.ResponseWriter, key string) bool {
 	w.Header().Set("Content-Type", cachedResp.ContentType)
 	stripRemoteHeaders(w, cachedResp.Headers)
 	w.Header().Set("X-Cache", "HIT")
+	if !cachedResp.StoredAt.IsZero() {
+		age := cachedResp.InitialAge + time.Since(cachedResp.StoredAt)
+		w.Header().Set("Age", strconv.FormatInt(int64(age/time.Second), 10))
+	}
 	w.WriteHeader(cachedResp.Status)
 	_, _ = w.Write(cachedResp.Body) //nolint:gosec // G705: proxy passthrough by design
 
@@ -124,7 +175,9 @@ func (api *api) fetchProxy(
 	r *http.Request,
 	parsedOriginalURL *url.URL,
 	targetURL, customOrigin, customReferer, cacheKey string,
+	fill *cacheFill,
 ) {
+	requestStarted := time.Now()
 	resp, err := api.proxyService.URL(r.Context(), parsedOriginalURL, customOrigin, customReferer)
 	if err != nil {
 		if _, ok := errors.AsType[*proxy.ValidationError](err); ok {
@@ -140,6 +193,7 @@ func (api *api) fetchProxy(
 	stripRemoteHeaders(w, resp.Headers)
 	w.Header().Set("X-Cache", "MISS")
 	if resp.Status == http.StatusTooManyRequests {
+		fill.retryAfter = new(resp.Headers["Retry-After"])
 		w.Header().Set("Cache-Control", "no-store")
 	}
 
@@ -147,9 +201,17 @@ func (api *api) fetchProxy(
 		defer resp.Body.Close()
 	}
 
-	var responseBody []byte
+	cacheable, received, age, expires := proxyCacheLifetime(resp, requestStarted)
+	cachedResp := &CachedResponse{
+		ContentType: resp.ContentType,
+		Headers:     resp.Headers,
+		Status:      resp.Status,
+		StoredAt:    received,
+		InitialAge:  age,
+	}
 
 	if resp.Content != nil {
+		var responseBody []byte
 		const proxyURI = "/proxy"
 		switch {
 		case (proxy.IsM3U8ContentType(resp.ContentType) || proxy.IsM3U8URL(targetURL)) && proxy.IsActualM3U8Content(resp.Content):
@@ -166,14 +228,10 @@ func (api *api) fetchProxy(
 
 		w.WriteHeader(resp.Status)
 
-		if resp.Status >= 200 && resp.Status < 300 {
-			cachedResp := &CachedResponse{
-				ContentType: resp.ContentType,
-				Headers:     resp.Headers,
-				Status:      resp.Status,
-				Body:        responseBody,
-			}
-			api.cache.Set(cacheKey, cachedResp, int64(len(responseBody)))
+		if cacheable {
+			cachedResp.ContentType = resp.ContentType
+			cachedResp.Body = responseBody
+			api.storeProxyResponse(cacheKey, fill, cachedResp, expires)
 		}
 
 		_, _ = w.Write(responseBody) //nolint:gosec // proxy passthrough by design
@@ -182,7 +240,7 @@ func (api *api) fetchProxy(
 
 	w.WriteHeader(resp.Status)
 
-	if resp.Status < 200 || resp.Status >= 300 {
+	if !cacheable {
 		_, _ = io.Copy(w, resp.Body)
 		return
 	}
@@ -199,25 +257,13 @@ func (api *api) fetchProxy(
 	}
 
 	if !lw.dropped {
-		cachedResp := &CachedResponse{
-			ContentType: resp.ContentType,
-			Headers:     resp.Headers,
-			Status:      resp.Status,
-			Body:        buf.Bytes(),
-		}
-		api.cache.Set(cacheKey, cachedResp, int64(buf.Len()))
+		cachedResp.Body = buf.Bytes()
+		api.storeProxyResponse(cacheKey, fill, cachedResp, expires)
 	}
 }
 
-// buildCacheKey scopes a cache entry to the origin/referer overrides that
-// were used to produce it. Requests without overrides keep using the bare
-// target URL as the key.
 func buildCacheKey(targetURL, customOrigin, customReferer string) string {
-	if customOrigin == "" && customReferer == "" {
-		return targetURL
-	}
-
-	return targetURL + "|origin=" + customOrigin + "|referer=" + customReferer
+	return strconv.Quote(targetURL) + strconv.Quote(customOrigin) + strconv.Quote(customReferer)
 }
 
 func (api *api) handleHealth(w http.ResponseWriter, r *http.Request) {
@@ -230,8 +276,13 @@ func (api *api) handleHealth(w http.ResponseWriter, r *http.Request) {
 }
 
 func (api *api) handleCacheClear(w http.ResponseWriter, r *http.Request) {
+	api.cacheMu.Lock()
+	api.cacheEpoch++
 	api.cache.Clear()
+	clear(api.cacheFills)
+	api.cacheMu.Unlock()
 
+	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	response := `{"status":"ok","message":"cache cleared"}`

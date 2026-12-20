@@ -46,6 +46,11 @@ func New(ttl time.Duration, maxSize int64) *Cache {
 
 // Set stores a value in the cache with TTL and size
 func (c *Cache) Set(key string, value any, size int64) {
+	c.SetUntil(key, value, size, time.Time{})
+}
+
+// SetUntil stores a value until the earlier of the cache TTL and deadline.
+func (c *Cache) SetUntil(key string, value any, size int64, deadline time.Time) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
@@ -54,7 +59,15 @@ func (c *Cache) Set(key string, value any, size int64) {
 		return
 	}
 
-	expiration := time.Now().Add(c.ttl).UnixNano()
+	now := time.Now()
+	expires := now.Add(c.ttl)
+	if !deadline.IsZero() && deadline.Before(expires) {
+		expires = deadline
+	}
+	if !expires.After(now) {
+		return
+	}
+	expiration := expires.UnixNano()
 
 	// Check if it already exists
 	if ent, ok := c.items[key]; ok {

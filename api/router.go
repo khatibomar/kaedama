@@ -13,7 +13,9 @@ import (
 type api struct {
 	proxyService *proxy.Service
 	cache        *cache.Cache
-	cacheFills   sync.Map
+	cacheMu      sync.Mutex
+	cacheEpoch   uint64
+	cacheFills   map[string]*cacheFill
 	maxCacheSize int64
 }
 
