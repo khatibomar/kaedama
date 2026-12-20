@@ -102,16 +102,21 @@ func (api *api) serveProxyCache(w http.ResponseWriter, r *http.Request, key stri
 		select {
 		case <-fill.done:
 			if fill.retryAfter != nil {
-				w.Header().Set("Cache-Control", "no-store")
-				if *fill.retryAfter != "" {
-					w.Header().Set("Retry-After", *fill.retryAfter)
-				}
+				setRateLimitHeaders(w.Header(), *fill.retryAfter)
 				http.Error(w, http.StatusText(http.StatusTooManyRequests), http.StatusTooManyRequests)
 				return
 			}
 		case <-r.Context().Done():
 			return
 		}
+	}
+}
+
+func setRateLimitHeaders(headers http.Header, retryAfter string) {
+	headers.Set("Cache-Control", "no-store")
+	if retryAfter != "" {
+		headers.Set("Retry-After", retryAfter)
+		headers.Add("Access-Control-Expose-Headers", "Retry-After")
 	}
 }
 
@@ -194,7 +199,7 @@ func (api *api) fetchProxy(
 	w.Header().Set("X-Cache", "MISS")
 	if resp.Status == http.StatusTooManyRequests {
 		fill.retryAfter = new(resp.Headers["Retry-After"])
-		w.Header().Set("Cache-Control", "no-store")
+		setRateLimitHeaders(w.Header(), *fill.retryAfter)
 	}
 
 	if resp.Body != nil {

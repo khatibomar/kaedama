@@ -43,8 +43,11 @@ func New() *Service {
 	}
 
 	client := &http.Client{
-		Transport: transport,
-		Timeout:   30 * time.Second,
+		Transport: &anikotoTransport{
+			upstream: transport,
+			slot:     make(chan struct{}, 1),
+		},
+		Timeout: 30 * time.Second,
 	}
 
 	return &Service{
