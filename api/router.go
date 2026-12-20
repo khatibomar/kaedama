@@ -3,6 +3,7 @@ package api
 import (
 	"log/slog"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/khatibomar/kaedama/cache"
@@ -12,6 +13,7 @@ import (
 type api struct {
 	proxyService *proxy.Service
 	cache        *cache.Cache
+	cacheFills   sync.Map
 	maxCacheSize int64
 }
 

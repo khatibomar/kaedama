@@ -1,6 +1,65 @@
 package api
 
-import "testing"
+import (
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"sync"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/khatibomar/kaedama/cache"
+)
+
+func TestServeProxyCacheCoalescesConcurrentMisses(t *testing.T) {
+	t.Parallel()
+
+	handler := &api{cache: cache.New(time.Minute, 1024)}
+	synctest.Test(t, func(t *testing.T) {
+		const key = "https://example.com/segment.png?mod=1"
+		const body = "segment"
+
+		release := make(chan struct{})
+		fetches := 0
+		var mu sync.Mutex
+		var requests sync.WaitGroup
+		responses := make([]*httptest.ResponseRecorder, 3)
+		for i := range responses {
+			recorder := httptest.NewRecorder()
+			responses[i] = recorder
+			requests.Go(func() {
+				req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/proxy", nil)
+				handler.serveProxyCache(recorder, req, key, func() {
+					mu.Lock()
+					fetches++
+					mu.Unlock()
+					<-release
+
+					handler.cache.Set(key, &CachedResponse{
+						Status: http.StatusOK,
+						Body:   []byte(body),
+					}, int64(len(body)))
+					recorder.WriteHeader(http.StatusOK)
+					_, _ = io.WriteString(recorder, body)
+				})
+			})
+		}
+
+		synctest.Wait()
+		close(release)
+		requests.Wait()
+
+		if fetches != 1 {
+			t.Errorf("upstream requests = %d, want 1", fetches)
+		}
+		for _, response := range responses {
+			if response.Code != http.StatusOK || response.Body.String() != body {
+				t.Errorf("response = %d %q, want 200 %q", response.Code, response.Body, body)
+			}
+		}
+	})
+}
 
 func TestBuildCacheKey(t *testing.T) {
 	t.Parallel()

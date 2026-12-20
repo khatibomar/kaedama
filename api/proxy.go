@@ -72,17 +72,59 @@ func (api *api) handleProxy(w http.ResponseWriter, r *http.Request) {
 	// segments would silently lose their origin/referer.
 	cacheKey := buildCacheKey(targetURL, customOrigin, customReferer)
 
-	if cached, exists := api.cache.Get(cacheKey); exists {
-		if cachedResp, ok := cached.(*CachedResponse); ok {
-			w.Header().Set("Content-Type", cachedResp.ContentType)
-			stripRemoteHeaders(w, cachedResp.Headers)
-			w.Header().Set("X-Cache", "HIT")
-			w.WriteHeader(cachedResp.Status)
-			_, _ = w.Write(cachedResp.Body) //nolint:gosec // G705: proxy passthrough by design
-			return
-		}
+	api.serveProxyCache(w, r, cacheKey, func() {
+		api.fetchProxy(w, r, parsedOriginalURL, targetURL, customOrigin, customReferer, cacheKey)
+	})
+}
+
+func (api *api) serveProxyCache(w http.ResponseWriter, r *http.Request, key string, fetch func()) {
+	if api.writeCachedResponse(w, key) {
+		return
 	}
 
+	done := make(chan struct{})
+	active, waiting := api.cacheFills.LoadOrStore(key, done)
+	if waiting {
+		select {
+		case <-active.(chan struct{}):
+		case <-r.Context().Done():
+			return
+		}
+	} else {
+		defer func() {
+			api.cacheFills.Delete(key)
+			close(done)
+		}()
+	}
+
+	// Check again after a concurrent request had a chance to fill the cache.
+	if !api.writeCachedResponse(w, key) {
+		fetch()
+	}
+}
+
+func (api *api) writeCachedResponse(w http.ResponseWriter, key string) bool {
+	cached, _ := api.cache.Get(key)
+	cachedResp, ok := cached.(*CachedResponse)
+	if !ok {
+		return false
+	}
+
+	w.Header().Set("Content-Type", cachedResp.ContentType)
+	stripRemoteHeaders(w, cachedResp.Headers)
+	w.Header().Set("X-Cache", "HIT")
+	w.WriteHeader(cachedResp.Status)
+	_, _ = w.Write(cachedResp.Body) //nolint:gosec // G705: proxy passthrough by design
+
+	return true
+}
+
+func (api *api) fetchProxy(
+	w http.ResponseWriter,
+	r *http.Request,
+	parsedOriginalURL *url.URL,
+	targetURL, customOrigin, customReferer, cacheKey string,
+) {
 	resp, err := api.proxyService.URL(r.Context(), parsedOriginalURL, customOrigin, customReferer)
 	if err != nil {
 		if _, ok := errors.AsType[*proxy.ValidationError](err); ok {
@@ -97,6 +139,9 @@ func (api *api) handleProxy(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", resp.ContentType)
 	stripRemoteHeaders(w, resp.Headers)
 	w.Header().Set("X-Cache", "MISS")
+	if resp.Status == http.StatusTooManyRequests {
+		w.Header().Set("Cache-Control", "no-store")
+	}
 
 	if resp.Body != nil {
 		defer resp.Body.Close()
@@ -137,6 +182,11 @@ func (api *api) handleProxy(w http.ResponseWriter, r *http.Request) {
 
 	w.WriteHeader(resp.Status)
 
+	if resp.Status < 200 || resp.Status >= 300 {
+		_, _ = io.Copy(w, resp.Body)
+		return
+	}
+
 	var buf bytes.Buffer
 	lw := &limitedWriter{
 		w:       w,
@@ -145,10 +195,6 @@ func (api *api) handleProxy(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if _, err := io.Copy(lw, resp.Body); err != nil {
-		return
-	}
-
-	if resp.Status < 200 || resp.Status >= 300 {
 		return
 	}
 
