@@ -9,12 +9,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/andybalholm/brotli"
 	"github.com/klauspost/compress/zstd"
@@ -23,20 +25,24 @@ import (
 func newTestService(t *testing.T) *Service {
 	t.Helper()
 
-	service, err := New("", "")
+	service, err := New(testLogger(), "", "")
 	if err != nil {
 		t.Fatalf("create service: %v", err)
 	}
 	return service
 }
 
-func TestOutboundProxy(t *testing.T) {
+func testLogger() *slog.Logger {
+	return slog.New(slog.NewJSONHandler(io.Discard, nil))
+}
+
+func TestOutboundProxyPool(t *testing.T) {
 	t.Parallel()
 
-	t.Run("routes listed hosts and subdomains through the proxy", func(t *testing.T) {
+	t.Run("matches listed hosts and subdomains", func(t *testing.T) {
 		t.Parallel()
 
-		proxyFunc, err := outboundProxy("socks5://127.0.0.1:1080", "nexabloom.top, .Example.COM")
+		pool, err := newOutboundProxyPool("socks5://127.0.0.1:1080", "nexabloom.top, .Example.COM", testLogger())
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -47,31 +53,24 @@ func TestOutboundProxy(t *testing.T) {
 			"https://sub.example.com/segment.ts",
 		} {
 			req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, rawURL, nil)
-			got, err := proxyFunc(req)
-			if err != nil {
-				t.Fatalf("select proxy for %s: %v", rawURL, err)
-			}
-			if got == nil || got.String() != "socks5://127.0.0.1:1080" {
-				t.Errorf("proxy for %s = %v, want socks5://127.0.0.1:1080", rawURL, got)
+			if !pool.matches(req) {
+				t.Errorf("pool should match %s", rawURL)
 			}
 		}
 
 		req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "https://notnexabloom.top/segment.ts", nil)
-		got, err := proxyFunc(req)
-		if err != nil {
-			t.Fatalf("select proxy for other host: %v", err)
-		}
-		if got != nil {
-			t.Errorf("proxy for other host = %v, want nil", got)
+		if pool.matches(req) {
+			t.Error("pool should not match unrelated host")
 		}
 	})
 
 	t.Run("rotates through a proxy list", func(t *testing.T) {
 		t.Parallel()
 
-		proxyFunc, err := outboundProxy(
+		pool, err := newOutboundProxyPool(
 			"http://127.0.0.1:8080, socks5://user:pass@127.0.0.1:1080,http://127.0.0.1:8888",
 			"nexabloom.top",
+			testLogger(),
 		)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
@@ -84,53 +83,115 @@ func TestOutboundProxy(t *testing.T) {
 			"http://127.0.0.1:8080",
 		}
 		for i, wantProxy := range want {
-			req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "https://nexabloom.top/segment.ts", nil)
-			got, err := proxyFunc(req)
-			if err != nil {
-				t.Fatalf("select proxy %d: %v", i, err)
+			_, entry, _, ok := pool.acquire()
+			if !ok {
+				t.Fatalf("acquire %d: no proxy available", i)
 			}
-			if got == nil || got.String() != wantProxy {
-				t.Errorf("proxy %d = %v, want %s", i, got, wantProxy)
-			}
-
-			// Requests to other hosts must not advance the rotation.
-			other := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "https://example.com/a", nil)
-			got, err = proxyFunc(other)
-			if err != nil {
-				t.Fatalf("select proxy for other host: %v", err)
-			}
-			if got != nil {
-				t.Errorf("proxy for other host = %v, want nil", got)
+			if entry.url.String() != wantProxy {
+				t.Errorf("proxy %d = %v, want %s", i, entry.url, wantProxy)
 			}
 		}
 	})
 
-	t.Run("empty hosts routes everything through the proxy", func(t *testing.T) {
+	t.Run("banned proxy is skipped until cooldown expires", func(t *testing.T) {
 		t.Parallel()
 
-		proxyFunc, err := outboundProxy("http://127.0.0.1:8080", "")
+		pool, err := newOutboundProxyPool(
+			"http://127.0.0.1:8080,http://127.0.0.1:8888",
+			"",
+			testLogger(),
+		)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "https://anything.example/segment.ts", nil)
-		got, err := proxyFunc(req)
-		if err != nil {
-			t.Fatalf("select proxy: %v", err)
+
+		now := time.Unix(1700000000, 0)
+		pool.now = func() time.Time { return now }
+
+		idx, _, _, ok := pool.acquire()
+		if !ok {
+			t.Fatal("expected first proxy")
 		}
-		if got == nil || got.String() != "http://127.0.0.1:8080" {
-			t.Errorf("proxy = %v, want http://127.0.0.1:8080", got)
+		newly, cooldown := pool.markBanned(idx)
+		if !newly || cooldown != banBaseCooldown {
+			t.Fatalf("markBanned = (%v, %v), want (true, %v)", newly, cooldown, banBaseCooldown)
+		}
+
+		_, entry, _, ok := pool.acquire()
+		if !ok || entry.url.String() != "http://127.0.0.1:8888" {
+			t.Fatalf("expected second proxy while first is banned, got %v (ok=%v)", entry, ok)
+		}
+
+		now = now.Add(banBaseCooldown)
+		_, entry, _, ok = pool.acquire()
+		if !ok || entry.url.String() != "http://127.0.0.1:8080" {
+			t.Fatalf("expected first proxy after cooldown, got %v (ok=%v)", entry, ok)
 		}
 	})
 
-	t.Run("empty proxy uses environment", func(t *testing.T) {
+	t.Run("repeat ban escalates cooldown", func(t *testing.T) {
 		t.Parallel()
 
-		proxyFunc, err := outboundProxy("  ", "nexabloom.top")
+		pool, err := newOutboundProxyPool("http://127.0.0.1:8080", "", testLogger())
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		if proxyFunc == nil {
-			t.Fatal("expected a proxy selector")
+
+		now := time.Unix(1700000000, 0)
+		pool.now = func() time.Time { return now }
+
+		idx, _, _, _ := pool.acquire()
+		newly, firstCooldown := pool.markBanned(idx)
+		if !newly || firstCooldown != banBaseCooldown {
+			t.Fatalf("first ban = (%v, %v), want (true, %v)", newly, firstCooldown, banBaseCooldown)
+		}
+		if newly, _ := pool.markBanned(idx); newly {
+			t.Error("repeat markBanned while cooling should not report a new ban")
+		}
+
+		now = now.Add(2 * banBaseCooldown)
+		idx, _, _, ok := pool.acquire()
+		if !ok {
+			t.Fatal("expected proxy after cooldown")
+		}
+		_, secondCooldown := pool.markBanned(idx)
+		if secondCooldown <= firstCooldown {
+			t.Errorf("second cooldown = %v, want > %v", secondCooldown, firstCooldown)
+		}
+	})
+
+	t.Run("all proxies cooling down reports retry after", func(t *testing.T) {
+		t.Parallel()
+
+		pool, err := newOutboundProxyPool("http://127.0.0.1:8080", "", testLogger())
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+
+		now := time.Unix(1700000000, 0)
+		pool.now = func() time.Time { return now }
+
+		idx, _, _, _ := pool.acquire()
+		pool.markBanned(idx)
+
+		_, _, retryAfter, ok := pool.acquire()
+		if ok {
+			t.Fatal("expected no available proxy")
+		}
+		if retryAfter != banBaseCooldown {
+			t.Errorf("retryAfter = %v, want %v", retryAfter, banBaseCooldown)
+		}
+	})
+
+	t.Run("empty proxy list returns nil pool", func(t *testing.T) {
+		t.Parallel()
+
+		pool, err := newOutboundProxyPool("  ", "nexabloom.top", testLogger())
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if pool != nil {
+			t.Fatal("expected nil pool")
 		}
 	})
 
@@ -144,11 +205,128 @@ func TestOutboundProxy(t *testing.T) {
 		t.Run("invalid "+raw, func(t *testing.T) {
 			t.Parallel()
 
-			if _, err := outboundProxy(raw, ""); err == nil {
+			if _, err := newOutboundProxyPool(raw, "", testLogger()); err == nil {
 				t.Errorf("expected error for %q", raw)
 			}
 		})
 	}
+}
+
+func TestBrowserTransportFailsOverOnBan(t *testing.T) {
+	t.Parallel()
+
+	var logs bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&logs, nil))
+
+	// First upstream rejects the request as a banned IP; second serves it.
+	bannedUpstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	defer bannedUpstream.Close()
+	goodUpstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer goodUpstream.Close()
+
+	bannedProxy := newTunnelProxy(t, bannedUpstream.Listener.Addr().String())
+	defer bannedProxy.Close()
+	goodProxy := newTunnelProxy(t, goodUpstream.Listener.Addr().String())
+	defer goodProxy.Close()
+
+	pool, err := newOutboundProxyPool(bannedProxy.URL+","+goodProxy.URL, "", logger)
+	if err != nil {
+		t.Fatalf("create pool: %v", err)
+	}
+	transport := newBrowserTransport(pool, logger)
+
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "https://upstream.example/segment.ts", nil)
+	if err != nil {
+		t.Fatalf("create request: %v", err)
+	}
+	resp, err := transport.RoundTrip(req)
+	if err != nil {
+		t.Fatalf("round trip: %v", err)
+	}
+	defer resp.Body.Close()
+
+	body, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusOK || string(body) != "ok" {
+		t.Fatalf("response = %d %q, want 200 %q", resp.StatusCode, body, "ok")
+	}
+	if !strings.Contains(logs.String(), "outbound proxy banned by upstream") {
+		t.Errorf("expected critical ban log, got %s", logs.String())
+	}
+
+	// Banned proxy must be skipped for the next request as well.
+	pool.mu.Lock()
+	bannedUntil := pool.entries[0].cooldownUntil
+	pool.mu.Unlock()
+	if bannedUntil.IsZero() {
+		t.Error("expected banned proxy cooldown to be recorded")
+	}
+
+	req, err = http.NewRequestWithContext(t.Context(), http.MethodGet, "https://upstream.example/segment2.ts", nil)
+	if err != nil {
+		t.Fatalf("create second request: %v", err)
+	}
+	resp, err = transport.RoundTrip(req)
+	if err != nil {
+		t.Fatalf("second round trip: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Errorf("second response status = %d, want 200", resp.StatusCode)
+	}
+}
+
+// newTunnelProxy starts a minimal HTTP CONNECT proxy that always tunnels to
+// targetAddr, regardless of the requested host.
+func newTunnelProxy(t *testing.T, targetAddr string) *httptest.Server {
+	t.Helper()
+
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodConnect {
+			http.Error(w, "connect only", http.StatusMethodNotAllowed)
+			return
+		}
+		upstream, err := net.Dial("tcp", targetAddr)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		hijacker, ok := w.(http.Hijacker)
+		if !ok {
+			upstream.Close()
+			http.Error(w, "hijacking not supported", http.StatusInternalServerError)
+			return
+		}
+		client, buf, err := hijacker.Hijack()
+		if err != nil {
+			upstream.Close()
+			return
+		}
+		if _, err := buf.WriteString("HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
+			client.Close()
+			upstream.Close()
+			return
+		}
+		if err := buf.Flush(); err != nil {
+			client.Close()
+			upstream.Close()
+			return
+		}
+		go func() {
+			defer upstream.Close()
+			defer client.Close()
+			_, _ = io.Copy(upstream, buf)
+		}()
+		go func() {
+			defer upstream.Close()
+			defer client.Close()
+			_, _ = io.Copy(client, upstream)
+		}()
+	}))
 }
 
 func TestValidateURL(t *testing.T) {

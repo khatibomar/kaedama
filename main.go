@@ -100,6 +100,14 @@ func main() {
 	level.Set(slog.LevelError)
 	log := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{
 		Level: &level,
+		ReplaceAttr: func(_ []string, attr slog.Attr) slog.Attr {
+			if attr.Key == slog.LevelKey {
+				if lvl, ok := attr.Value.Any().(slog.Level); ok && lvl >= proxy.LevelCritical {
+					attr.Value = slog.StringValue("CRITICAL")
+				}
+			}
+			return attr
+		},
 	}))
 	if err := envconfig.Process("", &cfg); err != nil {
 		log.Error("Failed to parse configs", slog.Any("error", err))
@@ -152,7 +160,7 @@ func realMain(log *slog.Logger, cfg Config) error {
 	defer cancel()
 
 	cacheTTL := time.Duration(cfg.CacheTTL) * time.Second
-	proxyService, err := proxy.New(cfg.OutboundProxy, cfg.OutboundHosts)
+	proxyService, err := proxy.New(log, cfg.OutboundProxy, cfg.OutboundHosts)
 	if err != nil {
 		return fmt.Errorf("create proxy service: %w", err)
 	}

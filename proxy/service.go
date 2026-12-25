@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
@@ -29,15 +30,15 @@ type Service struct {
 	client *http.Client
 }
 
-func New(outboundProxyURL, outboundProxyHosts string) (*Service, error) {
-	proxyFunc, err := outboundProxy(outboundProxyURL, outboundProxyHosts)
+func New(log *slog.Logger, outboundProxyURL, outboundProxyHosts string) (*Service, error) {
+	pool, err := newOutboundProxyPool(outboundProxyURL, outboundProxyHosts, log)
 	if err != nil {
 		return nil, err
 	}
 
 	client := &http.Client{
 		Transport: &anikotoTransport{
-			upstream: newBrowserTransport(proxyFunc),
+			upstream: newBrowserTransport(pool, log),
 			slot:     make(chan struct{}, 1),
 		},
 		Timeout: 30 * time.Second,
