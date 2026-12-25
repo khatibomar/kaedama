@@ -66,6 +66,45 @@ func TestOutboundProxy(t *testing.T) {
 		}
 	})
 
+	t.Run("rotates through a proxy list", func(t *testing.T) {
+		t.Parallel()
+
+		proxyFunc, err := outboundProxy(
+			"http://127.0.0.1:8080, socks5://user:pass@127.0.0.1:1080,http://127.0.0.1:8888",
+			"nexabloom.top",
+		)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+
+		want := []string{
+			"http://127.0.0.1:8080",
+			"socks5://user:pass@127.0.0.1:1080",
+			"http://127.0.0.1:8888",
+			"http://127.0.0.1:8080",
+		}
+		for i, wantProxy := range want {
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "https://nexabloom.top/segment.ts", nil)
+			got, err := proxyFunc(req)
+			if err != nil {
+				t.Fatalf("select proxy %d: %v", i, err)
+			}
+			if got == nil || got.String() != wantProxy {
+				t.Errorf("proxy %d = %v, want %s", i, got, wantProxy)
+			}
+
+			// Requests to other hosts must not advance the rotation.
+			other := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "https://example.com/a", nil)
+			got, err = proxyFunc(other)
+			if err != nil {
+				t.Fatalf("select proxy for other host: %v", err)
+			}
+			if got != nil {
+				t.Errorf("proxy for other host = %v, want nil", got)
+			}
+		}
+	})
+
 	t.Run("empty hosts routes everything through the proxy", func(t *testing.T) {
 		t.Parallel()
 

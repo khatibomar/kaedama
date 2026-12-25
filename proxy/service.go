@@ -6,7 +6,6 @@ import (
 	"compress/gzip"
 	"compress/zlib"
 	"context"
-	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
@@ -36,21 +35,9 @@ func New(outboundProxyURL, outboundProxyHosts string) (*Service, error) {
 		return nil, err
 	}
 
-	// Create HTTP client with custom transport for better performance
-	transport := &http.Transport{
-		Proxy: proxyFunc,
-		//nolint:gosec // Disable SSL certificate verification
-		TLSClientConfig: &tls.Config{
-			InsecureSkipVerify: true, // This ignores SSL certificate errors
-		},
-		MaxIdleConns:        100,
-		MaxIdleConnsPerHost: 30,
-		IdleConnTimeout:     90 * time.Second,
-	}
-
 	client := &http.Client{
 		Transport: &anikotoTransport{
-			upstream: transport,
+			upstream: newBrowserTransport(proxyFunc),
 			slot:     make(chan struct{}, 1),
 		},
 		Timeout: 30 * time.Second,
@@ -59,55 +46,6 @@ func New(outboundProxyURL, outboundProxyHosts string) (*Service, error) {
 	return &Service{
 		client: client,
 	}, nil
-}
-
-// outboundProxy builds the proxy selector for the upstream transport.
-// An optional proxy URL applies to the hosts listed in outboundProxyHosts
-// (comma-separated; a domain also matches its subdomains). If no hosts are
-// listed, it applies to all requests. Requests not routed to the proxy follow
-// the standard HTTP_PROXY/HTTPS_PROXY/NO_PROXY variables.
-func outboundProxy(proxyURL, hostsList string) (func(*http.Request) (*url.URL, error), error) {
-	raw := strings.TrimSpace(proxyURL)
-	if raw == "" {
-		return http.ProxyFromEnvironment, nil
-	}
-
-	target, err := url.Parse(raw)
-	if err != nil {
-		return nil, fmt.Errorf("invalid OUTBOUND_PROXY: %w", err)
-	}
-	if target.Host == "" {
-		return nil, fmt.Errorf("invalid OUTBOUND_PROXY %q: must include a host", raw)
-	}
-	switch target.Scheme {
-	case "http", "https", "socks5", "socks5h":
-	default:
-		return nil, fmt.Errorf("invalid OUTBOUND_PROXY scheme %q: expected http, https, socks5 or socks5h", target.Scheme)
-	}
-
-	var hosts []string
-	for part := range strings.SplitSeq(hostsList, ",") {
-		if h := strings.TrimSuffix(strings.ToLower(strings.TrimPrefix(strings.TrimSpace(part), ".")), "."); h != "" {
-			hosts = append(hosts, h)
-		}
-	}
-
-	return func(req *http.Request) (*url.URL, error) {
-		if len(hosts) == 0 || matchesAnyHost(req.URL.Hostname(), hosts) {
-			return target, nil
-		}
-		return http.ProxyFromEnvironment(req)
-	}, nil
-}
-
-func matchesAnyHost(hostname string, hosts []string) bool {
-	hostname = strings.TrimSuffix(strings.ToLower(hostname), ".")
-	for _, host := range hosts {
-		if hostname == host || strings.HasSuffix(hostname, "."+host) {
-			return true
-		}
-	}
-	return false
 }
 
 type ValidationError struct {

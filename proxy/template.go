@@ -17,7 +17,7 @@ type template struct {
 }
 
 // defaultUserAgent used when a template doesn't specify one.
-const defaultUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:137.0) Gecko/20100101 Firefox/137.0"
+const defaultUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:147.0) Gecko/20100101 Firefox/147.0"
 
 const (
 	headerUserAgent = "user-agent"
