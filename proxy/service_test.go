@@ -25,7 +25,7 @@ import (
 func newTestService(t *testing.T) *Service {
 	t.Helper()
 
-	service, err := New(testLogger(), "", "")
+	service, err := New(testLogger(), "", "", "")
 	if err != nil {
 		t.Fatalf("create service: %v", err)
 	}
@@ -234,11 +234,24 @@ func TestBrowserTransportFailsOverOnBan(t *testing.T) {
 	goodProxy := newTunnelProxy(t, goodUpstream.Listener.Addr().String())
 	defer goodProxy.Close()
 
+	webhookReceived := make(chan string, 1)
+	webhook := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body bytes.Buffer
+		_, _ = io.Copy(&body, r.Body)
+		webhookReceived <- body.String()
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer webhook.Close()
+
 	pool, err := newOutboundProxyPool(bannedProxy.URL+","+goodProxy.URL, "", logger)
 	if err != nil {
 		t.Fatalf("create pool: %v", err)
 	}
-	transport := newBrowserTransport(pool, logger)
+	notifier, err := newDiscordNotifier(webhook.URL, logger)
+	if err != nil {
+		t.Fatalf("create notifier: %v", err)
+	}
+	transport := newBrowserTransport(pool, logger, notifier)
 
 	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "https://upstream.example/segment.ts", nil)
 	if err != nil {
@@ -256,6 +269,17 @@ func TestBrowserTransportFailsOverOnBan(t *testing.T) {
 	}
 	if !strings.Contains(logs.String(), "outbound proxy banned by upstream") {
 		t.Errorf("expected critical ban log, got %s", logs.String())
+	}
+
+	select {
+	case payload := <-webhookReceived:
+		for _, want := range []string{"Outbound proxy banned", bannedProxy.URL, "403", "upstream.example"} {
+			if !strings.Contains(payload, want) {
+				t.Errorf("webhook payload missing %q: %s", want, payload)
+			}
+		}
+	case <-time.After(2 * time.Second):
+		t.Error("expected discord webhook notification")
 	}
 
 	// Banned proxy must be skipped for the next request as well.

@@ -90,6 +90,7 @@ type Config struct {
 	CORSOrigins    string     `default:"*"           envconfig:"CORS_ORIGINS"`
 	OutboundProxy  string     `envconfig:"OUTBOUND_PROXY"`
 	OutboundHosts  string     `envconfig:"OUTBOUND_PROXY_HOSTS"`
+	DiscordWebhook string     `envconfig:"DISCORD_WEBHOOK_URL"`
 }
 
 func main() {
@@ -160,7 +161,7 @@ func realMain(log *slog.Logger, cfg Config) error {
 	defer cancel()
 
 	cacheTTL := time.Duration(cfg.CacheTTL) * time.Second
-	proxyService, err := proxy.New(log, cfg.OutboundProxy, cfg.OutboundHosts)
+	proxyService, err := proxy.New(log, cfg.OutboundProxy, cfg.OutboundHosts, cfg.DiscordWebhook)
 	if err != nil {
 		return fmt.Errorf("create proxy service: %w", err)
 	}

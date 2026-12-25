@@ -30,15 +30,19 @@ type Service struct {
 	client *http.Client
 }
 
-func New(log *slog.Logger, outboundProxyURL, outboundProxyHosts string) (*Service, error) {
+func New(log *slog.Logger, outboundProxyURL, outboundProxyHosts, discordWebhookURL string) (*Service, error) {
 	pool, err := newOutboundProxyPool(outboundProxyURL, outboundProxyHosts, log)
+	if err != nil {
+		return nil, err
+	}
+	notifier, err := newDiscordNotifier(discordWebhookURL, log)
 	if err != nil {
 		return nil, err
 	}
 
 	client := &http.Client{
 		Transport: &anikotoTransport{
-			upstream: newBrowserTransport(pool, log),
+			upstream: newBrowserTransport(pool, log, notifier),
 			slot:     make(chan struct{}, 1),
 		},
 		Timeout: 30 * time.Second,

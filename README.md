@@ -59,6 +59,7 @@ Configure the application using environment variables:
 - `CORS_ORIGINS`: Allowed CORS origins (default: *)
 - `OUTBOUND_PROXY`: Optional outbound proxy or comma-separated list of proxies for selected upstream requests (e.g. `http://user:pass@host:port,socks5://host:port`); multiple proxies are used round-robin. Other hosts still honor standard `HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY` variables.
 - `OUTBOUND_PROXY_HOSTS`: Comma-separated hostnames/domains routed through `OUTBOUND_PROXY` (e.g. `anikotoapi.site,nexabloom.top`; subdomains match too). If empty, `OUTBOUND_PROXY` applies to all requests.
+- `DISCORD_WEBHOOK_URL`: Optional Discord webhook URL. When an outbound proxy is newly banned, a critical alert with the proxy, host, status and cooldown is posted to the channel.
 
 Upstream requests use a Firefox-emulating TLS client (TLS/HTTP/2 fingerprint, header order, browser headers, per-proxy cookie jars) instead of Go's default HTTP fingerprint. If a proxy returns 403/429/451 or fails to connect, it is put in cooldown (starting at 10m/30s, escalating on repeat bans), a `CRITICAL` log entry is emitted, and the request is retried on another proxy. If every proxy is cooling down the proxy responds with `503` and `Retry-After`. Ban state is in-memory and resets on restart.
 

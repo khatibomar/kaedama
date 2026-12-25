@@ -223,21 +223,23 @@ func proxyCooldown(base, limit time.Duration, failures int) time.Duration {
 // instead of Go's default client fingerprint. One client is kept per proxy so
 // each egress IP keeps its own connection pool and cookies.
 type browserTransport struct {
-	pool   *outboundProxyPool
-	logger *slog.Logger
+	pool     *outboundProxyPool
+	logger   *slog.Logger
+	notifier *discordNotifier
 
 	mu      sync.Mutex
 	clients map[string]tls_client.HttpClient
 }
 
-func newBrowserTransport(pool *outboundProxyPool, logger *slog.Logger) *browserTransport {
+func newBrowserTransport(pool *outboundProxyPool, logger *slog.Logger, notifier *discordNotifier) *browserTransport {
 	if logger == nil {
 		logger = slog.Default()
 	}
 	return &browserTransport{
-		pool:    pool,
-		logger:  logger,
-		clients: make(map[string]tls_client.HttpClient),
+		pool:     pool,
+		logger:   logger,
+		notifier: notifier,
+		clients:  make(map[string]tls_client.HttpClient),
 	}
 }
 
@@ -298,12 +300,14 @@ func (t *browserTransport) roundTripPool(req *http.Request) (*http.Response, err
 		if isBanStatus(resp.StatusCode) {
 			newly, cooldown := t.pool.markBanned(idx)
 			if newly {
+				redacted := entry.url.Redacted()
 				t.logger.Log(req.Context(), LevelCritical, "outbound proxy banned by upstream",
-					"proxy", entry.url.Redacted(),
+					"proxy", redacted,
 					"host", req.URL.Hostname(),
 					"status", resp.StatusCode,
 					"cooldown", cooldown.String(),
 				)
+				t.notifier.notifyBan(redacted, req.URL.Hostname(), resp.StatusCode, cooldown)
 			}
 			if canRetry(req) {
 				_ = resp.Body.Close()
