@@ -9,7 +9,7 @@ func TestService_ProcessVTT(t *testing.T) {
 	t.Parallel()
 
 	base, _ := url.Parse("https://subs.example.com/abc/preview.vtt")
-	service := New()
+	service := newTestService(t)
 
 	tests := []struct {
 		name    string

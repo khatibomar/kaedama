@@ -88,6 +88,8 @@ type Config struct {
 	MaxCacheSize   MemorySize `default:"104857600"   envconfig:"MAX_CACHE_SIZE"`
 	RequestTimeout int        `default:"30000"       envconfig:"REQUEST_TIMEOUT"`
 	CORSOrigins    string     `default:"*"           envconfig:"CORS_ORIGINS"`
+	OutboundProxy  string     `envconfig:"OUTBOUND_PROXY"`
+	OutboundHosts  string     `envconfig:"OUTBOUND_PROXY_HOSTS"`
 }
 
 func main() {
@@ -150,7 +152,10 @@ func realMain(log *slog.Logger, cfg Config) error {
 	defer cancel()
 
 	cacheTTL := time.Duration(cfg.CacheTTL) * time.Second
-	proxyService := proxy.New()
+	proxyService, err := proxy.New(cfg.OutboundProxy, cfg.OutboundHosts)
+	if err != nil {
+		return fmt.Errorf("create proxy service: %w", err)
+	}
 	handler := api.New(log, proxyService, cfg.CORSOrigins, cacheTTL, int64(cfg.MaxCacheSize))
 
 	address := fmt.Sprintf("%s:%d", cfg.Host, cfg.Port)

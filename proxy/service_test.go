@@ -20,6 +20,98 @@ import (
 	"github.com/klauspost/compress/zstd"
 )
 
+func newTestService(t *testing.T) *Service {
+	t.Helper()
+
+	service, err := New("", "")
+	if err != nil {
+		t.Fatalf("create service: %v", err)
+	}
+	return service
+}
+
+func TestOutboundProxy(t *testing.T) {
+	t.Parallel()
+
+	t.Run("routes listed hosts and subdomains through the proxy", func(t *testing.T) {
+		t.Parallel()
+
+		proxyFunc, err := outboundProxy("socks5://127.0.0.1:1080", "nexabloom.top, .Example.COM")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+
+		for _, rawURL := range []string{
+			"https://nexabloom.top/segment.ts",
+			"https://cdn.nexabloom.top/segment.ts",
+			"https://sub.example.com/segment.ts",
+		} {
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, rawURL, nil)
+			got, err := proxyFunc(req)
+			if err != nil {
+				t.Fatalf("select proxy for %s: %v", rawURL, err)
+			}
+			if got == nil || got.String() != "socks5://127.0.0.1:1080" {
+				t.Errorf("proxy for %s = %v, want socks5://127.0.0.1:1080", rawURL, got)
+			}
+		}
+
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "https://notnexabloom.top/segment.ts", nil)
+		got, err := proxyFunc(req)
+		if err != nil {
+			t.Fatalf("select proxy for other host: %v", err)
+		}
+		if got != nil {
+			t.Errorf("proxy for other host = %v, want nil", got)
+		}
+	})
+
+	t.Run("empty hosts routes everything through the proxy", func(t *testing.T) {
+		t.Parallel()
+
+		proxyFunc, err := outboundProxy("http://127.0.0.1:8080", "")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "https://anything.example/segment.ts", nil)
+		got, err := proxyFunc(req)
+		if err != nil {
+			t.Fatalf("select proxy: %v", err)
+		}
+		if got == nil || got.String() != "http://127.0.0.1:8080" {
+			t.Errorf("proxy = %v, want http://127.0.0.1:8080", got)
+		}
+	})
+
+	t.Run("empty proxy uses environment", func(t *testing.T) {
+		t.Parallel()
+
+		proxyFunc, err := outboundProxy("  ", "nexabloom.top")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if proxyFunc == nil {
+			t.Fatal("expected a proxy selector")
+		}
+	})
+
+	invalid := []string{
+		"://missing-scheme",
+		"http://",
+		"ftp://proxy.example.com:21",
+		"127.0.0.1:8080",
+	}
+	for _, raw := range invalid {
+		t.Run("invalid "+raw, func(t *testing.T) {
+			t.Parallel()
+
+			if _, err := outboundProxy(raw, ""); err == nil {
+				t.Errorf("expected error for %q", raw)
+			}
+		})
+	}
+}
+
 func TestValidateURL(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -48,7 +140,7 @@ func TestService_URL(t *testing.T) {
 	privateIPRanges = []*net.IPNet{}
 	defer func() { privateIPRanges = origRanges }()
 
-	service := New()
+	service := newTestService(t)
 	ctx := context.Background()
 
 	t.Run("non-m3u8 proxy", func(t *testing.T) {
@@ -269,7 +361,7 @@ func TestService_URL(t *testing.T) {
 
 func TestService_ProcessM3U8(t *testing.T) {
 	t.Parallel()
-	service := New()
+	service := newTestService(t)
 	proxyURL := "http://proxy.local/proxy"
 
 	tests := []struct {
@@ -372,7 +464,7 @@ func TestService_ProcessM3U8(t *testing.T) {
 
 func TestService_ProcessM3U8_OriginReferer(t *testing.T) {
 	t.Parallel()
-	service := New()
+	service := newTestService(t)
 	proxyURL := "/proxy"
 
 	origin := "https://megaplay.buzz"
@@ -441,7 +533,7 @@ func TestService_ProcessM3U8_OriginReferer(t *testing.T) {
 
 func TestDecompressContent(t *testing.T) {
 	t.Parallel()
-	service := New()
+	service := newTestService(t)
 
 	t.Run("empty encoding", func(t *testing.T) {
 		t.Parallel()
@@ -502,7 +594,7 @@ func TestIsActualM3U8Content(t *testing.T) {
 
 func TestDecompressContent_InvalidData(t *testing.T) {
 	t.Parallel()
-	service := New()
+	service := newTestService(t)
 	invalidData := []byte("this is not compressed data")
 
 	t.Run("invalid deflate", func(t *testing.T) {
@@ -546,7 +638,7 @@ func TestValidateURL_LookupFailure(t *testing.T) {
 
 func TestService_URL_ContextCanceled(t *testing.T) {
 	t.Parallel()
-	service := New()
+	service := newTestService(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel() // cancel immediately
 

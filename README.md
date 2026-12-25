@@ -57,6 +57,8 @@ Configure the application using environment variables:
 - `MAX_CACHE_SIZE`: Max cache size (e.g. 104857600, 100Mi, 1Gi) (default: 104857600)
 - `REQUEST_TIMEOUT`: Request timeout in milliseconds (default: 30000)
 - `CORS_ORIGINS`: Allowed CORS origins (default: *)
+- `OUTBOUND_PROXY`: Optional outbound proxy for selected upstream requests (e.g. `http://user:pass@host:port`, `socks5://host:port`). Other hosts still honor standard `HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY` variables.
+- `OUTBOUND_PROXY_HOSTS`: Comma-separated hostnames/domains routed through `OUTBOUND_PROXY` (e.g. `anikotoapi.site,nexabloom.top`; subdomains match too). If empty, `OUTBOUND_PROXY` applies to all requests.
 
 ## Development
 
