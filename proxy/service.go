@@ -33,7 +33,11 @@ type Service struct {
 	requestTimeout time.Duration
 }
 
-func New(log *slog.Logger, outboundProxyURL, outboundProxyHosts, discordWebhookURL string, requestTimeout time.Duration) (*Service, error) {
+func New(
+	log *slog.Logger,
+	outboundProxyURL, outboundProxyHosts, discordWebhookURL string,
+	requestTimeout time.Duration,
+) (*Service, error) {
 	if requestTimeout <= 0 {
 		return nil, errors.New("request timeout must be positive")
 	}
@@ -174,7 +178,7 @@ func (s *Service) URL(ctx context.Context, requestURL *url.URL, customOrigin, cu
 		req.Header.Set(key, value)
 	}
 
-	resp, err := s.client.Do(req)
+	resp, err := s.client.Do(req) //nolint:bodyclose // Body is closed by idleTimeoutBody.Close.
 	if err != nil {
 		timedOut := errors.Is(context.Cause(reqCtx), ErrUpstreamTimeout)
 		release()
@@ -205,7 +209,7 @@ func (s *Service) URL(ctx context.Context, requestURL *url.URL, customOrigin, cu
 		body:    resp.Body,
 		timer:   timer,
 		timeout: s.requestTimeout,
-		ctx:     reqCtx,
+		cause:   func() error { return context.Cause(reqCtx) },
 		cancel:  cancel,
 	}
 
@@ -248,7 +252,7 @@ type idleTimeoutBody struct {
 	body    io.ReadCloser
 	timer   *time.Timer
 	timeout time.Duration
-	ctx     context.Context
+	cause   func() error
 	cancel  context.CancelCauseFunc
 }
 
@@ -256,7 +260,7 @@ func (b *idleTimeoutBody) Read(p []byte) (int, error) {
 	b.timer.Reset(b.timeout)
 	n, err := b.body.Read(p)
 	b.timer.Stop()
-	if err != nil && !errors.Is(err, io.EOF) && errors.Is(context.Cause(b.ctx), ErrUpstreamTimeout) {
+	if err != nil && !errors.Is(err, io.EOF) && errors.Is(b.cause(), ErrUpstreamTimeout) {
 		return n, fmt.Errorf("upstream body timeout: %w: %w", ErrUpstreamTimeout, err)
 	}
 	return n, err

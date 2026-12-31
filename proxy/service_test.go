@@ -612,12 +612,13 @@ func TestNewRejectsNonPositiveRequestTimeout(t *testing.T) {
 }
 
 type stalledBody struct {
-	ctx context.Context
+	done  <-chan struct{}
+	cause func() error
 }
 
 func (b stalledBody) Read([]byte) (int, error) {
-	<-b.ctx.Done()
-	return 0, b.ctx.Err()
+	<-b.done
+	return 0, b.cause()
 }
 
 func (b stalledBody) Close() error { return nil }
@@ -668,11 +669,15 @@ func TestService_URL_Timeout(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			service := &Service{
 				client: &http.Client{Transport: anikotoTestTransport(func(req *http.Request) (*http.Response, error) {
+					reqCtx := req.Context()
 					return &http.Response{
 						StatusCode: http.StatusOK,
 						Header:     http.Header{"Content-Type": {"application/octet-stream"}},
-						Body:       stalledBody{ctx: req.Context()},
-						Request:    req,
+						Body: stalledBody{
+							done:  reqCtx.Done(),
+							cause: func() error { return context.Cause(reqCtx) },
+						},
+						Request: req,
 					}, nil
 				})},
 				requestTimeout: time.Second,

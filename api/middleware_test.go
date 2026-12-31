@@ -1,7 +1,6 @@
 package api
 
 import (
-	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -24,13 +23,29 @@ func TestProxyOriginMiddleware(t *testing.T) {
 		{name: "wildcard allows foreign origin", allowed: "*", origin: "https://evil.example", wantStatus: http.StatusOK},
 		{name: "allowed origin", allowed: allowed, origin: "https://allowed.example", wantStatus: http.StatusOK},
 		{name: "foreign origin", allowed: allowed, origin: "https://evil.example", wantStatus: http.StatusForbidden},
-		{name: "look-alike suffix domain", allowed: allowed, origin: "https://allowed.example.evil.com", wantStatus: http.StatusForbidden},
+		{
+			name:       "look-alike suffix domain",
+			allowed:    allowed,
+			origin:     "https://allowed.example.evil.com",
+			wantStatus: http.StatusForbidden,
+		},
 		{name: "null origin", allowed: allowed, origin: "null", wantStatus: http.StatusForbidden},
 		{name: "allowed referer only", allowed: allowed, referer: "https://allowed.example/path/page.html", wantStatus: http.StatusOK},
 		{name: "foreign referer", allowed: allowed, referer: "https://evil.example/page.html", wantStatus: http.StatusForbidden},
-		{name: "look-alike referer", allowed: allowed, referer: "https://allowed.example.evil.com/page.html", wantStatus: http.StatusForbidden},
+		{
+			name:       "look-alike referer",
+			allowed:    allowed,
+			referer:    "https://allowed.example.evil.com/page.html",
+			wantStatus: http.StatusForbidden,
+		},
 		{name: "neither header", allowed: allowed, wantStatus: http.StatusForbidden},
-		{name: "foreign origin with allowed referer", allowed: allowed, origin: "https://evil.example", referer: "https://allowed.example/", wantStatus: http.StatusForbidden},
+		{
+			name:       "foreign origin with allowed referer",
+			allowed:    allowed,
+			origin:     "https://evil.example",
+			referer:    "https://allowed.example/",
+			wantStatus: http.StatusForbidden,
+		},
 	}
 
 	for _, tt := range tests {
@@ -71,7 +86,7 @@ func TestOriginMiddlewareOnlyAppliesToProxyRoute(t *testing.T) {
 	t.Parallel()
 
 	const allowed = "https://allowed.example"
-	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
+	logger := slog.New(slog.DiscardHandler)
 	handler := New(logger, nil, allowed, time.Minute, 1<<20)
 
 	tests := []struct {

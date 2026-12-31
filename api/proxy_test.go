@@ -167,7 +167,7 @@ func TestFetchProxyAbortsFailedBodyCopy(t *testing.T) {
 			tunnel := newTestTunnelProxy(t, upstream.Listener.Addr().String())
 			defer tunnel.Close()
 
-			logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
+			logger := slog.New(slog.DiscardHandler)
 			service, err := proxy.New(logger, tunnel.URL, "192.0.2.1", "", time.Second)
 			if err != nil {
 				t.Fatalf("create proxy service: %v", err)
