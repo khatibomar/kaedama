@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/khatibomar/kaedama/proxy"
@@ -47,6 +48,10 @@ var remoteHeaderDenylist = map[string]struct{}{
 // skipping any header that we manage ourselves.
 func stripRemoteHeaders(w http.ResponseWriter, headers map[string]string) {
 	for k, v := range headers {
+		if strings.EqualFold(k, "Vary") {
+			w.Header().Add("Vary", v)
+			continue
+		}
 		if _, denied := remoteHeaderDenylist[k]; !denied {
 			w.Header().Set(k, v)
 		}

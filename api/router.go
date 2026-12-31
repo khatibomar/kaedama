@@ -34,7 +34,7 @@ func New(
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", api.handleHealth)
-	mux.HandleFunc("GET /proxy", api.handleProxy)
+	mux.Handle("GET /proxy", proxyOriginMiddleware(corsOrigins)(http.HandlerFunc(api.handleProxy)))
 	mux.HandleFunc("GET /cache/clear", api.handleCacheClear)
 
 	loggingMiddleware := loggingMiddleware(log)

@@ -3,6 +3,7 @@ package api
 import (
 	"log/slog"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 )
@@ -53,6 +54,51 @@ func (lrw *loggingResponseWriter) Write(b []byte) (int, error) {
 	return n, err
 }
 
+func matchesAllowedOrigin(allowedOrigins, origin string) bool {
+	origin = strings.TrimSpace(origin)
+	if origin == "" || origin == "null" {
+		return false
+	}
+	for allowedOrigin := range strings.SplitSeq(allowedOrigins, ",") {
+		if origin == strings.TrimSpace(allowedOrigin) {
+			return true
+		}
+	}
+	return false
+}
+
+func refererOrigin(referer string) string {
+	u, err := url.Parse(strings.TrimSpace(referer))
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return ""
+	}
+	return u.Scheme + "://" + u.Host
+}
+
+func proxyOriginMiddleware(allowedOrigins string) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if allowedOrigins != "*" && !proxyRequestOriginAllowed(allowedOrigins, r) {
+				w.Header().Set("Cache-Control", "no-store")
+				http.Error(w, http.StatusText(http.StatusForbidden), http.StatusForbidden)
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
+func proxyRequestOriginAllowed(allowedOrigins string, r *http.Request) bool {
+	if origin := r.Header.Get("Origin"); origin != "" {
+		return matchesAllowedOrigin(allowedOrigins, origin)
+	}
+	referer := r.Header.Get("Referer")
+	if referer == "" {
+		return false
+	}
+	return matchesAllowedOrigin(allowedOrigins, refererOrigin(referer))
+}
+
 func corsMiddleware(allowedOrigins string) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -61,14 +107,11 @@ func corsMiddleware(allowedOrigins string) func(http.Handler) http.Handler {
 			// Set CORS headers
 			if allowedOrigins == "*" {
 				w.Header().Set("Access-Control-Allow-Origin", "*")
-			} else if origin != "" {
-				origins := strings.SplitSeq(allowedOrigins, ",")
-				for allowedOrigin := range origins {
-					allowedOrigin = strings.TrimSpace(allowedOrigin)
-					if origin == allowedOrigin {
-						w.Header().Set("Access-Control-Allow-Origin", origin)
-						break
-					}
+			} else {
+				w.Header().Add("Vary", "Origin")
+				w.Header().Add("Vary", "Referer")
+				if matchesAllowedOrigin(allowedOrigins, origin) {
+					w.Header().Set("Access-Control-Allow-Origin", strings.TrimSpace(origin))
 				}
 			}
 
