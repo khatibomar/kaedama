@@ -161,7 +161,7 @@ func realMain(log *slog.Logger, cfg Config) error {
 	defer cancel()
 
 	cacheTTL := time.Duration(cfg.CacheTTL) * time.Second
-	proxyService, err := proxy.New(log, cfg.OutboundProxy, cfg.OutboundHosts, cfg.DiscordWebhook)
+	proxyService, err := proxy.New(log, cfg.OutboundProxy, cfg.OutboundHosts, cfg.DiscordWebhook, time.Duration(cfg.RequestTimeout)*time.Millisecond)
 	if err != nil {
 		return fmt.Errorf("create proxy service: %w", err)
 	}

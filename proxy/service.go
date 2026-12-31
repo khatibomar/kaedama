@@ -26,11 +26,18 @@ const (
 	schemeHTTPS = "https"
 )
 
+var ErrUpstreamTimeout = errors.New("upstream timeout")
+
 type Service struct {
-	client *http.Client
+	client         *http.Client
+	requestTimeout time.Duration
 }
 
-func New(log *slog.Logger, outboundProxyURL, outboundProxyHosts, discordWebhookURL string) (*Service, error) {
+func New(log *slog.Logger, outboundProxyURL, outboundProxyHosts, discordWebhookURL string, requestTimeout time.Duration) (*Service, error) {
+	if requestTimeout <= 0 {
+		return nil, errors.New("request timeout must be positive")
+	}
+
 	pool, err := newOutboundProxyPool(outboundProxyURL, outboundProxyHosts, log)
 	if err != nil {
 		return nil, err
@@ -45,11 +52,11 @@ func New(log *slog.Logger, outboundProxyURL, outboundProxyHosts, discordWebhookU
 			upstream: newBrowserTransport(pool, log, notifier),
 			slot:     make(chan struct{}, 1),
 		},
-		Timeout: 30 * time.Second,
 	}
 
 	return &Service{
-		client: client,
+		client:         client,
+		requestTimeout: requestTimeout,
 	}, nil
 }
 
@@ -148,8 +155,18 @@ func (s *Service) URL(ctx context.Context, requestURL *url.URL, customOrigin, cu
 		headers["referer"] = customReferer
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
+	reqCtx, cancel := context.WithCancelCause(ctx)
+	timer := time.AfterFunc(s.requestTimeout, func() {
+		cancel(ErrUpstreamTimeout)
+	})
+	release := func() {
+		timer.Stop()
+		cancel(nil)
+	}
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, targetURL, nil)
 	if err != nil {
+		release()
 		return nil, fmt.Errorf("failed to create request: %w", err)
 	}
 
@@ -159,8 +176,15 @@ func (s *Service) URL(ctx context.Context, requestURL *url.URL, customOrigin, cu
 
 	resp, err := s.client.Do(req)
 	if err != nil {
+		timedOut := errors.Is(context.Cause(reqCtx), ErrUpstreamTimeout)
+		release()
+		if timedOut {
+			return nil, fmt.Errorf("proxy request timed out: %w: %w", ErrUpstreamTimeout, err)
+		}
 		return nil, fmt.Errorf("proxy request failed: %w", err)
 	}
+
+	timer.Stop()
 
 	contentType := resp.Header.Get("Content-Type")
 	if contentType == "" {
@@ -177,6 +201,14 @@ func (s *Service) URL(ctx context.Context, requestURL *url.URL, customOrigin, cu
 		headers["Cache-Control"] = strings.Join(values, ", ")
 	}
 
+	body := &idleTimeoutBody{
+		body:    resp.Body,
+		timer:   timer,
+		timeout: s.requestTimeout,
+		ctx:     reqCtx,
+		cancel:  cancel,
+	}
+
 	isM3U8 := IsM3U8ContentType(contentType) || IsM3U8URL(targetURL)
 	isVTT := IsVTTContentType(contentType) || IsVTTURL(targetURL)
 	if !isM3U8 && !isVTT {
@@ -184,13 +216,13 @@ func (s *Service) URL(ctx context.Context, requestURL *url.URL, customOrigin, cu
 			ContentType: contentType,
 			Headers:     headers,
 			Status:      resp.StatusCode,
-			Body:        resp.Body,
+			Body:        body,
 		}, nil
 	}
 
-	defer resp.Body.Close()
+	defer body.Close()
 
-	content, err := io.ReadAll(resp.Body)
+	content, err := io.ReadAll(body)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read response body: %w", err)
 	}
@@ -210,6 +242,30 @@ func (s *Service) URL(ctx context.Context, requestURL *url.URL, customOrigin, cu
 		Status:      resp.StatusCode,
 		Content:     content,
 	}, nil
+}
+
+type idleTimeoutBody struct {
+	body    io.ReadCloser
+	timer   *time.Timer
+	timeout time.Duration
+	ctx     context.Context
+	cancel  context.CancelCauseFunc
+}
+
+func (b *idleTimeoutBody) Read(p []byte) (int, error) {
+	b.timer.Reset(b.timeout)
+	n, err := b.body.Read(p)
+	b.timer.Stop()
+	if err != nil && !errors.Is(err, io.EOF) && errors.Is(context.Cause(b.ctx), ErrUpstreamTimeout) {
+		return n, fmt.Errorf("upstream body timeout: %w: %w", ErrUpstreamTimeout, err)
+	}
+	return n, err
+}
+
+func (b *idleTimeoutBody) Close() error {
+	b.timer.Stop()
+	b.cancel(nil)
+	return b.body.Close()
 }
 
 // normalizeURL fixes malformed protocol-relative-looking URLs like

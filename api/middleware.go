@@ -21,16 +21,17 @@ func loggingMiddleware(log *slog.Logger) func(http.Handler) http.Handler {
 			)
 
 			lrw := &loggingResponseWriter{ResponseWriter: w, status: http.StatusOK}
+			defer func() {
+				log.DebugContext(r.Context(),
+					"Request completed",
+					slog.String("method", r.Method),
+					slog.String("uri", r.RequestURI),
+					slog.Int("status", lrw.status),
+					slog.Int("size", lrw.size),
+					slog.String("latency", time.Since(start).String()),
+				)
+			}()
 			next.ServeHTTP(lrw, r)
-
-			log.DebugContext(r.Context(),
-				"Request completed",
-				slog.String("method", r.Method),
-				slog.String("uri", r.RequestURI),
-				slog.Int("status", lrw.status),
-				slog.Int("size", lrw.size),
-				slog.String("latency", time.Since(start).String()),
-			)
 		})
 	}
 }

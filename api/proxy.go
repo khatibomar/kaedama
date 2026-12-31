@@ -185,6 +185,10 @@ func (api *api) fetchProxy(
 	requestStarted := time.Now()
 	resp, err := api.proxyService.URL(r.Context(), parsedOriginalURL, customOrigin, customReferer)
 	if err != nil {
+		if errors.Is(err, proxy.ErrUpstreamTimeout) {
+			http.Error(w, err.Error(), http.StatusGatewayTimeout)
+			return
+		}
 		if _, ok := errors.AsType[*proxy.ValidationError](err); ok {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
@@ -246,7 +250,9 @@ func (api *api) fetchProxy(
 	w.WriteHeader(resp.Status)
 
 	if !cacheable {
-		_, _ = io.Copy(w, resp.Body)
+		if _, err := io.Copy(w, resp.Body); err != nil {
+			panic(http.ErrAbortHandler)
+		}
 		return
 	}
 
@@ -258,7 +264,7 @@ func (api *api) fetchProxy(
 	}
 
 	if _, err := io.Copy(lw, resp.Body); err != nil {
-		return
+		panic(http.ErrAbortHandler)
 	}
 
 	if !lw.dropped {

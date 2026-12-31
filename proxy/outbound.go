@@ -19,8 +19,6 @@ import (
 )
 
 const (
-	outboundTimeout = 30 * time.Second
-
 	// browserAcceptEncoding matches what Firefox sends and avoids Go's
 	// automatic gzip-only Accept-Encoding.
 	browserAcceptEncoding = "gzip, deflate, br, zstd"
@@ -367,7 +365,7 @@ func (t *browserTransport) clientFor(proxyURL string) (tls_client.HttpClient, er
 		tls_client.WithNotFollowRedirects(),
 		tls_client.WithDisableHttp3(),
 		tls_client.WithCookieJar(tls_client.NewCookieJar()),
-		tls_client.WithTimeoutMilliseconds(int(outboundTimeout.Milliseconds())),
+		tls_client.WithTimeoutMilliseconds(0),
 	}
 	if proxyURL != "" {
 		opts = append(opts, tls_client.WithProxyUrl(proxyURL))

@@ -16,6 +16,7 @@ import (
 	"net/url"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/andybalholm/brotli"
@@ -25,7 +26,7 @@ import (
 func newTestService(t *testing.T) *Service {
 	t.Helper()
 
-	service, err := New(testLogger(), "", "", "")
+	service, err := New(testLogger(), "", "", "", 30*time.Second)
 	if err != nil {
 		t.Fatalf("create service: %v", err)
 	}
@@ -597,6 +598,129 @@ func TestService_URL(t *testing.T) {
 		if err == nil {
 			t.Error("expected error for unreachable server")
 		}
+	})
+}
+
+func TestNewRejectsNonPositiveRequestTimeout(t *testing.T) {
+	t.Parallel()
+
+	for _, timeout := range []time.Duration{0, -time.Second} {
+		if _, err := New(testLogger(), "", "", "", timeout); err == nil {
+			t.Errorf("New timeout %v: expected error", timeout)
+		}
+	}
+}
+
+type stalledBody struct {
+	ctx context.Context
+}
+
+func (b stalledBody) Read([]byte) (int, error) {
+	<-b.ctx.Done()
+	return 0, b.ctx.Err()
+}
+
+func (b stalledBody) Close() error { return nil }
+
+type pacedBody struct {
+	chunks [][]byte
+	delay  time.Duration
+}
+
+func (b *pacedBody) Read(p []byte) (int, error) {
+	if len(b.chunks) == 0 {
+		return 0, io.EOF
+	}
+	time.Sleep(b.delay)
+	chunk := b.chunks[0]
+	b.chunks = b.chunks[1:]
+	return copy(p, chunk), nil
+}
+
+func (b *pacedBody) Close() error { return nil }
+
+func TestService_URL_Timeout(t *testing.T) {
+	t.Parallel()
+
+	target, _ := url.Parse("http://192.0.2.1/stream")
+
+	t.Run("stalled headers", func(t *testing.T) {
+		t.Parallel()
+
+		synctest.Test(t, func(t *testing.T) {
+			service := &Service{
+				client: &http.Client{Transport: anikotoTestTransport(func(req *http.Request) (*http.Response, error) {
+					<-req.Context().Done()
+					return nil, req.Context().Err()
+				})},
+				requestTimeout: time.Second,
+			}
+
+			if _, err := service.URL(t.Context(), target, "", ""); !errors.Is(err, ErrUpstreamTimeout) {
+				t.Fatalf("URL error = %v, want ErrUpstreamTimeout", err)
+			}
+		})
+	})
+
+	t.Run("stalled body", func(t *testing.T) {
+		t.Parallel()
+
+		synctest.Test(t, func(t *testing.T) {
+			service := &Service{
+				client: &http.Client{Transport: anikotoTestTransport(func(req *http.Request) (*http.Response, error) {
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": {"application/octet-stream"}},
+						Body:       stalledBody{ctx: req.Context()},
+						Request:    req,
+					}, nil
+				})},
+				requestTimeout: time.Second,
+			}
+
+			res, err := service.URL(t.Context(), target, "", "")
+			if err != nil {
+				t.Fatalf("URL error = %v", err)
+			}
+			defer res.Body.Close()
+
+			if _, err := io.ReadAll(res.Body); !errors.Is(err, ErrUpstreamTimeout) {
+				t.Fatalf("Read error = %v, want ErrUpstreamTimeout", err)
+			}
+		})
+	})
+
+	t.Run("active body outlives request timeout", func(t *testing.T) {
+		t.Parallel()
+
+		synctest.Test(t, func(t *testing.T) {
+			chunks := [][]byte{[]byte("one"), []byte("two"), []byte("three"), []byte("four")}
+			service := &Service{
+				client: &http.Client{Transport: anikotoTestTransport(func(req *http.Request) (*http.Response, error) {
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": {"application/octet-stream"}},
+						Body:       &pacedBody{chunks: chunks, delay: 60 * time.Millisecond},
+						Request:    req,
+					}, nil
+				})},
+				requestTimeout: 100 * time.Millisecond,
+			}
+
+			res, err := service.URL(t.Context(), target, "", "")
+			if err != nil {
+				t.Fatalf("URL error = %v", err)
+			}
+			defer res.Body.Close()
+
+			content, err := io.ReadAll(res.Body)
+			if err != nil {
+				t.Fatalf("ReadAll error = %v", err)
+			}
+			if string(content) != "onetwothreefour" {
+				t.Errorf("content = %q, want %q", content, "onetwothreefour")
+			}
+		})
 	})
 }
 

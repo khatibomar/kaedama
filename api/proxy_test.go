@@ -1,15 +1,21 @@
 package api
 
 import (
+	"bytes"
 	"io"
+	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"strconv"
 	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"github.com/khatibomar/kaedama/cache"
+	"github.com/khatibomar/kaedama/proxy"
 )
 
 func TestServeProxyCacheCoalescesConcurrentMisses(t *testing.T) {
@@ -132,6 +138,115 @@ func TestServeProxyCacheSharesRateLimitWithWaiters(t *testing.T) {
 			t.Error("rate-limit response must not be stored")
 		}
 	})
+}
+
+func TestFetchProxyAbortsFailedBodyCopy(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name         string
+		cacheControl string
+	}{
+		{name: "cacheable", cacheControl: "max-age=60"},
+		{name: "non-cacheable", cacheControl: "no-store"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			const contentLength = 1 << 20
+			upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/octet-stream")
+				w.Header().Set("Cache-Control", tc.cacheControl)
+				w.Header().Set("Content-Length", strconv.Itoa(contentLength))
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write(bytes.Repeat([]byte("a"), 64<<10))
+				panic(http.ErrAbortHandler)
+			}))
+			defer upstream.Close()
+
+			tunnel := newTestTunnelProxy(t, upstream.Listener.Addr().String())
+			defer tunnel.Close()
+
+			logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
+			service, err := proxy.New(logger, tunnel.URL, "192.0.2.1", "", time.Second)
+			if err != nil {
+				t.Fatalf("create proxy service: %v", err)
+			}
+
+			handler := &api{
+				proxyService: service,
+				cache:        cache.New(time.Minute, 1<<20),
+				maxCacheSize: 1 << 20,
+			}
+			server := httptest.NewServer(http.HandlerFunc(handler.handleProxy))
+			defer server.Close()
+
+			target := url.QueryEscape("https://192.0.2.1/stream")
+			resp, err := server.Client().Get(server.URL + "/proxy?url=" + target)
+			if err != nil {
+				t.Fatalf("request proxy: %v", err)
+			}
+			defer resp.Body.Close()
+
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("status = %d, want 200", resp.StatusCode)
+			}
+			if _, err := io.ReadAll(resp.Body); err == nil {
+				t.Fatal("expected read error from truncated body")
+			}
+			if handler.cache.Size() != 0 {
+				t.Errorf("cache size = %d, want 0", handler.cache.Size())
+			}
+		})
+	}
+}
+
+// newTestTunnelProxy starts an HTTP CONNECT proxy that tunnels to targetAddr.
+func newTestTunnelProxy(t *testing.T, targetAddr string) *httptest.Server {
+	t.Helper()
+
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodConnect {
+			http.Error(w, "connect only", http.StatusMethodNotAllowed)
+			return
+		}
+		upstream, err := net.Dial("tcp", targetAddr)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		hijacker, ok := w.(http.Hijacker)
+		if !ok {
+			upstream.Close()
+			http.Error(w, "hijacking not supported", http.StatusInternalServerError)
+			return
+		}
+		client, buf, err := hijacker.Hijack()
+		if err != nil {
+			upstream.Close()
+			return
+		}
+		if _, err := buf.WriteString("HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
+			client.Close()
+			upstream.Close()
+			return
+		}
+		if err := buf.Flush(); err != nil {
+			client.Close()
+			upstream.Close()
+			return
+		}
+		go func() {
+			defer upstream.Close()
+			defer client.Close()
+			_, _ = io.Copy(upstream, buf)
+		}()
+		go func() {
+			defer upstream.Close()
+			defer client.Close()
+			_, _ = io.Copy(client, upstream)
+		}()
+	}))
 }
 
 func TestCacheClearDiscardsOldFill(t *testing.T) {
